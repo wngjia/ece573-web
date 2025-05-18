@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" type="text/css" href="course.css">
+<title>ECE 473/573 Fall 2026 - Project 7</title>
+</head>
+<body>
+
+<center>
+<p>
+<h1>ECE 473/573 Fall 2026 - Project 7</h1>
+<h1>Resilience and Chaos Engineering</h1>
+</p>
+
+<p><hr>
+<br>Report Due: 12/09 (Wed.), by the end of the day (Chicago time)
+<br><font color="red">No Extension, Deadline is Final</font>
+<br>Late submissions will NOT be graded
+<br>(This project is optional for ECE 473 students.)
+</p>
+
+</center>
+
+<hr><a name="objective" class="section">
+I. Objective</a>
+
+<p>
+In this project, you will learn the basics of Chaos Engineering,
+a systematic approach to inject faults into cloud computing systems.
+We have extended our marketplace with a Postgres outbox to address
+projection failures, and will introduce the Chaos Mesh platform
+for you to understand and test the marketplace when faults are presented.
+You will observe what happens to requests, Kafka jobs, Postgres results,
+and Cassandra read views while a component is unavailable and after it recovers.
+</p>
+
+<hr><a name="chaos" class="section">
+II. Chaos Engineering with Chaos Mesh</a>
+
+
+<p>
+A fault resilient service designed to survive failures needs to be tested before
+deployment since it will be too late to fix bugs or revise options and algorithms
+when failures actually happen.
+Testing such services will require us to inject faults into the underlying system.
+However, doing so in an ad-hoc manner, like to kill and restart containers or Pods
+in our previous projects, will lead to issues that prevent us to reproduce
+the situation for troubleshooting and improvements.
+On one hand, faulty behaviors are not all the same on different systems.
+For example, one cannot simply kill a Pod in K8s to mimic the behavior
+when a Docker container is killed since K8s will automatically restart the Pod.
+On the other hand, when faults are injected into a system manually,
+even with a detailed step-by-step instruction, it is difficult to follow
+certain schedule, not to mention people may make mistakes.
+</p>
+
+<p>
+Chaos engineering takes a systematic approach for fault injection.
+Fault types are standardized and scripts are introduced to define
+the fault injection process, with the added benefit of allowing
+version control.
+In this project, we will learn to use Chaos Mesh,
+an open-source Chaos engineering platform running in K8s clusters.
+</p>
+
+<p>
+Chaos engineering tests a system by introducing controlled failures and
+observing its behavior. A repeatable fault is more useful than manually
+killing a container: you can apply the same fault again, record when it
+started, and compare runs. Kubernetes may restart a failed Pod, so a single
+manual Pod deletion does not reproduce a sustained outage. Chaos Mesh runs
+inside Kubernetes and describes faults as resources that can be saved in
+YAML files and managed with <span class="command">kubectl</span>.
+</p>
+
+<p>
+Clone the repository <a href="https://github.com/wngjia/ece573-prj07.git">
+https://github.com/wngjia/ece573-prj07.git</a>
+that holds scripts and source code for Project 7.
+Similar to previous projects, please create a new VM by importing
+our VM Appliance, make a clone of the repository (or fork it first),
+and provision the instance with the script <span class="command">setup_vm.sh</span>.
+</p>
+
+<p>
+Briefly review our <span class="command">README.md</span>,
+either in its textual form, or directly on
+<a href="https://github.com/wngjia/ece573-prj07">
+GitHub</a> as a web page.
+From the Project 7 repository root, run
+<span class="command">create_cluster.sh</span> to create the cluster
+and setup the infrastructure.
+It will take some time to complete, and then you can verify the status of the cluster and the pods.
+<pre class="console">
+ubuntu@ubuntu24:~/ece573-prj07$ ./create_cluster.sh
+No kind clusters found.
+Creating cluster "ece573-prj07" ...
+...
+Created topic marketplace.commands.
+INSERT 0 4
+...
+daemon set "chaos-daemon" successfully rolled out
+ubuntu@ubuntu24:~/ece573-prj07$ kubectl get services,statefulsets,pods
+NAME                     TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)             AGE
+service/cassandra        ClusterIP   None         <none>        9042/TCP            4m2s
+service/kafka-headless   ClusterIP   None         <none>        9092/TCP,9093/TCP   2m31s
+service/kubernetes       ClusterIP   10.96.0.1    <none>        443/TCP             4m50s
+service/postgres         ClusterIP   10.96.73.2   <none>        5432/TCP            4m2s
+
+NAME                         READY   AGE
+statefulset.apps/cassandra   1/1     4m2s
+statefulset.apps/kafka       1/1     2m31s
+statefulset.apps/postgres    1/1     4m2s
+
+NAME              READY   STATUS    RESTARTS   AGE
+pod/cassandra-0   1/1     Running   0          4m2s
+pod/kafka-0       1/1     Running   0          2m31s
+pod/postgres-0    1/1     Running   0          4m2s
+</pre>
+Note that due to the limited resource available on the VM,
+we reduce all services to a single Pod.
+</p>
+
+<p>
+You may notice that the script <span class="command">create_cluster.sh</span>
+also installs Chaos Mesh at the end.
+Verify the status of Chaos Mesh as follows as it runs in its own namespace
+(while the shopping system uses the default namespace)
+<pre class="console">
+ubuntu@ubuntu24:~/ece573-prj07$ kubectl get -n chaos-mesh services,pods
+NAME                                    TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)                                 AGE
+service/chaos-daemon                    ClusterIP   None            <none>        31767/TCP,31766/TCP                     6m1s
+service/chaos-dashboard                 NodePort    10.96.6.146     <none>        2333:32504/TCP,2334:31978/TCP           6m1s
+service/chaos-mesh-controller-manager   ClusterIP   10.96.139.240   <none>        443/TCP,10081/TCP,10082/TCP,10080/TCP   6m1s
+service/chaos-mesh-dns-server           ClusterIP   10.96.123.31    <none>        53/UDP,53/TCP,9153/TCP,9288/TCP         6m1s
+
+NAME                                            READY   STATUS    RESTARTS   AGE
+pod/chaos-controller-manager-5bbbd6576b-n5vwh   1/1     Running   0          6m1s
+pod/chaos-controller-manager-5bbbd6576b-qjdp5   1/1     Running   0          6m1s
+pod/chaos-controller-manager-5bbbd6576b-zg5kn   1/1     Running   0          6m1s
+pod/chaos-daemon-4qnm9                          1/1     Running   0          6m1s
+pod/chaos-daemon-gcfch                          1/1     Running   0          6m1s
+pod/chaos-daemon-hdbnc                          1/1     Running   0          6m1s
+pod/chaos-daemon-ltwns                          1/1     Running   0          6m1s
+pod/chaos-daemon-qxfjr                          1/1     Running   0          6m1s
+pod/chaos-dashboard-57c47d976b-x5nhk            1/1     Running   0          6m1s
+pod/chaos-dns-server-6cf655cf5d-wf96g           1/1     Running   0          6m1s
+</pre>
+Inspect the names and roles of the Chaos Mesh controller and daemon Pods.
+Make an educated guess about their functionalities.
+</p>
+
+<p>
+Installing Chaos Mesh doesn't mean faults are injected already.
+Continue with <span class="command">deploy_apps.sh</span>
+and <span class="command">run_baseline.sh</span>
+to make sure everything works when the system experiences no failures.
+<pre class="console">
+ubuntu@ubuntu24:~/ece573-prj07$ ./deploy_apps.sh
+...
+deployment "login-service" successfully rolled out
+deployment "marketplace-service" successfully rolled out
+deployment "marketplace-worker" successfully rolled out
+deployment "outbox-worker" successfully rolled out
+Ready: marketplace http://127.0.0.1:8080; login http://127.0.0.1:8081
+ubuntu@ubuntu24:~/ece573-prj07$ kubectl get pods
+NAME                                  READY   STATUS    RESTARTS   AGE
+cassandra-0                           1/1     Running   0          17m
+kafka-0                               1/1     Running   0          15m
+login-service-5d9578685b-zm8lp        1/1     Running   0          29s
+marketplace-service-7c97fbb5f-8bb2c   1/1     Running   0          29s
+marketplace-worker-5bcd465df5-hpk98   1/1     Running   0          29s
+outbox-worker-6b7699785b-jbf62        1/1     Running   0          28s
+postgres-0                            1/1     Running   0          17m
+ubuntu@ubuntu24:~/ece573-prj07$ ./run_baseline.sh
+Set kubectl context to "kind-ece573-prj07"
+Checking application endpoint http://127.0.0.1:8080/healthz...
+Checking application endpoint http://127.0.0.1:8081/healthz...
+Baseline passed with seller Alice_a8e414ac6e55d46d and buyer Bob_a8e414ac6e55d46d. Responses are saved in out/.
+</pre>
+As mentioned before, in this project, we run a single Pod for each service
+due to limited resource on the VM.
+</p>
+
+<hr><a name="resilience" class="section">
+III. Resilience</a>
+
+<p>
+An important aspect before we inject faults into our cluster to test the marketplace
+is to define how the marketplace should behave,
+so that we can compare this expected behavior to the observed behavior
+during fault injection, decide if our design and implementation
+meet the requirements, and iterate as necessary.
+</p>
+
+<p>
+For the consistency of the data, in the first few projects we can guarantee that
+if a user receives a response indicating the listing or order request
+is processed successfully, then the result has been properly recorded in Postgres.
+Adding the Cassandra read view and then the Kafka job queue changes the system
+as we can no longer guarantee immediate updates to the databases,
+and multiple databases may hold different views of data.
+Therefore, the consistency can only be achieved eventually and we define
+the following two guarantees for our marketplace.
+<ol>
+<li>
+If a user receives a response indicating the request is accepted,
+then the request is eventually processed,
+and the result is in Postgres if the request is not rejected.
+</li>
+<li>
+The Cassandra read view is eventually updated to be consistent with Postgres.
+</li>
+</ol>
+We address the first guarantee in Project 6 by recording Kafka
+consumer offsets in Postgres.
+Marketplace workers then use these offsets at start-up
+to ensure each queued job is processed at least once.
+For the second guarantee, from experiments in Project 5
+we know that it cannot be resolved by retrying failed Cassandra
+updates since retries have to be bounded.
+Therefore, in this project, we introduce a projection outbox
+to record the projection needs in Postgres,
+and use an outbox worker to complete the projection eventually.
+Please refer to 'database/schema.sql' and 'outbox-worker/main.go'
+for more details.
+</p>
+
+<p>
+Nevertheless, these added services and workers may fail.
+Will these failures break the two desired guarantees?
+Here we list the related components.
+For each component, you will need to reason how its faults
+may cause other components to fail, and when it recovers,
+whether the system will be able to recover, without violating
+any of the guarantees. For example, if the marketplace service
+fails, users cannot send additional requests to the system.
+Therefore, its faults don't impact the two guarantees
+when it recovers.
+<ol>
+<li>
+Marketplace service: the RESTful API interface
+</li>
+<li>
+Kafka service: the job queue
+</li>
+<li>
+Marketplace worker: process jobs and update Postgres
+</li>
+<li>
+Postgres service: the SQL database with ACID guarantee
+</li>
+<li>
+Outbox worker: project data from Postgres to Cassandra
+</li>
+<li>
+Cassandra service: the read view
+</li>
+</ol>
+</p>
+
+<hr><a name="pod" class="section">
+IV. Pod Faults</a>
+
+<p>
+Chaos Mesh allows us to inject faults in a K8s cluster via CRDs
+(CustomResourceDefinitions).
+Like other K8s configurations, CRDs are defined in '.yaml' files.
+Two example CRDs are provided in 'chaos/cassandra-pod-failure.yaml'
+and 'chaos/outbox-worker-pod-kill.yaml'.
+Both define a Chaos Mesh 'PodChaos' resource.
+In each file, 'spec.selector' chooses Pods by namespace and 'app' label,
+while 'spec.mode: one' selects one matching Pod.
+The 'pod-failure' action keeps the selected Pod unavailable for the declared 'duration'.
+On the other hand, the 'pod-kill' action kills the Pod once
+and lets K8s replace it, and thus needs no duration.
+</p>
+
+<p>
+While you may use <span class="command">kubectl apply</span>
+and <span class="command">kubectl delete</span> to inject and remove the faults,
+we provide the script <span class="command">run_resilience.py</span>
+that streamlines the experiments.
+With a given '.yaml' fault to inject,
+this script first creates a new seller and submits 100 uniquely
+named listing requests at a fixed rate by default,
+without retrying failed POST requests.
+After half the requests have been submitted,
+it injects the fault, takes a checkpoint after all HTTP requests finish,
+removes the experiment, and waits up to 120 seconds for recovery.
+</p>
+
+<p>
+An example experiment with 'chaos/cassandra-pod-failure.yaml' is shown below.
+The script prints counts for accepted requests,
+jobs processed in Postgres, listings visible in Cassandra,
+and pending outbox rows.
+More detailed results are saved in 'out/resilience-*.json',
+in particular in the fields 'checkpoint' and 'after_recovery'.
+<pre class="console">
+ubuntu@ubuntu24:~/ece573-prj07$ ./run_resilience.py chaos/cassandra-pod-failure.yaml
+Starting cassandra-pod-failure: 100 listings at 2/s
+cassandra-pod-failure: applying cassandra-pod-failure.yaml after 50 submissions
+Results saved to /home/ubuntu/ece573-prj07/out/resilience-20261121-212059.json
+checkpoint: accepted_202=100, processed=100, cassandra_listings=49, pending_outbox=51
+after_recovery: accepted_202=100, processed=100, cassandra_listings=100, pending_outbox=0
+</pre>
+</p>
+
+<hr><a name="report" class="section">
+V. Project Deliverables</a>
+
+<p>
+Prepare a project report in .doc/.docx or .pdf format
+and submit it to Canvas before the deadline.
+Your project report should include the following
+for a total of 15 points:
+<ul>
+<li>
+Section II
+  <ul>
+  <li>(2 points)
+  Provide a screenshot to show that the Chaos Mesh Pods are running.
+  Identify the controller and daemon Pods and describe their likely roles.
+  </li>
+  <li>(1 point)
+  Identify the various functions in the source code to
+  explain how the listing request in baseline proceeds
+  through Kafka, the Postgres business result and outbox row,
+  and the Cassandra view.
+  </li>
+  </ul>
+</li>
+<li>
+Section III
+  <ul>
+  <li>(5 points)
+  For each of the five components except marketplace service,
+  explain how its faults may cause other components to fail
+  and explain when it recovers, how the system recovers
+  without violating any of the guarantees.
+  </li>
+  <li>(1 point)
+  How does the outbox worker in 'outbox-worker/main.go' handle
+  failures from Postgres and Cassandra databases?
+  What is the advantage and disadvantage to let K8s handle retries
+  instead of implementing a retry loop by ourselves?
+  </li>
+</ul>
+</li>
+<li>
+Section IV
+  <ul>
+  <li>(1 point)
+  What is the difference from the two fault types 'pod-failure' and 'pod-kill'?
+  </li>
+  <li>(2 points)
+  Provide screenshots for the experiments with two supplied faults.
+  Explain your expectations and decide whether the results match.
+  </li>
+  <li>(3 points)
+  Design three more faults, one each for Kafka service, marketplace worker,
+  and Postgres service. Experiment with them.
+  Provide screenshots and explain the results.
+  </li>
+  </ul>
+</li>
+</ul>
+</p>
+
+</body>
+</html>

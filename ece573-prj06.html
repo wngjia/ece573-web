@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" type="text/css" href="course.css">
+<title>ECE 473/573 Fall 2026 - Project 6</title>
+</head>
+<body>
+
+<center>
+<p>
+<h1>ECE 473/573 Fall 2026 - Project 6</h1>
+<h1>Distributed Message Queues</h1>
+</p>
+
+<p><hr>
+<br>Report Due: 12/06 (Sun.), by the end of the day (Chicago time)
+<br><font color="red">No Extension, Deadline is Final</font>
+<br>Late submissions will NOT be graded
+</p>
+</center>
+
+<hr><a name="objective" class="section">
+I. Objective</a>
+
+<p>
+In this project, you will learn the basics of Apache Kafka,
+a popular open-source distributed event streaming platform.
+We will continue to use Kubernetes (K8s) and kind to manage our cluster,
+while allowing the marketplace to publish listing and order commands
+to Kafka as soon as it accepts them.
+Background workers then consume the commands and commit their results to Postgres.
+You will inspect the Kafka cluster, its topics and partitions,
+and the way consumer workers recover when their assignments change.
+</p>
+
+<hr><a name="kafka" class="section">
+II. Kafka Services</a>
+
+<p>
+Clone the repository <a href="https://github.com/wngjia/ece573-prj06.git">
+https://github.com/wngjia/ece573-prj06.git</a>
+that holds scripts and source code for Project 6.
+Similar to previous projects, please create a new VM by importing
+our VM Appliance, make a clone of the repository (or fork it first),
+and provision the instance with the script <span class="command">setup_vm.sh</span>.
+</p>
+
+<p>
+Briefly review our <span class="command">README.md</span>,
+either in its textual form, or directly on
+<a href="https://github.com/wngjia/ece573-prj06">
+GitHub</a> as a web page.
+Similar to Project 5, <span class="command">kind-cluster.yaml</span>
+defines the local K8s cluster.
+From the Project 6 repository root, run
+<span class="command">create_cluster.sh</span> to create it.
+The script loads the database and Kafka images into kind,
+deploys Postgres, Cassandra, and Kafka, waits for the StatefulSets,
+and creates the Kafka topic.
+It will take some time to complete, especially on the first run.
+<pre class="console">
+ubuntu@ubuntu24:~/ece573-prj06$ ./create_cluster.sh
+No kind clusters found.
+Creating cluster "ece573-prj06" ...
+ ✓ Ensuring node image (kindest/node:v1.37.0) 🖼️
+ ✓ Preparing nodes 📦 📦 📦 📦 📦 📦
+ ✓ Writing configuration 📜
+ ✓ Starting control-plane 🕹️
+ ✓ Installing CNI 🔌
+ ✓ Installing StorageClass 💾
+ ✓ Joining worker nodes 🚜
+Set kubectl context to "kind-ece573-prj06"
+...
+Created topic marketplace.commands.
+INSERT 0 4
+</pre>
+</p>
+
+<p>
+Verify the status of the cluster and the pods.
+<pre class="console">
+ubuntu@ubuntu24:~/ece573-prj06$ kind get nodes --name ece573-prj06
+ece573-prj06-worker3
+ece573-prj06-worker5
+ece573-prj06-worker4
+ece573-prj06-worker
+ece573-prj06-worker2
+ece573-prj06-control-plane
+ubuntu@ubuntu24:~/ece573-prj06$ kubectl get services,statefulsets,pods
+NAME                     TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)             AGE
+service/cassandra        ClusterIP   None            <none>        9042/TCP            14m
+service/kafka-headless   ClusterIP   None            <none>        9092/TCP,9093/TCP   13m
+service/kubernetes       ClusterIP   10.96.0.1       <none>        443/TCP             15m
+service/postgres         ClusterIP   10.96.248.121   <none>        5432/TCP            14m
+
+NAME                         READY   AGE
+statefulset.apps/cassandra   1/1     14m
+statefulset.apps/kafka       3/3     13m
+statefulset.apps/postgres    1/1     14m
+
+NAME              READY   STATUS    RESTARTS   AGE
+pod/cassandra-0   1/1     Running   0          14m
+pod/kafka-0       1/1     Running   0          13m
+pod/kafka-1       1/1     Running   0          13m
+pod/kafka-2       1/1     Running   0          13m
+pod/postgres-0    1/1     Running   0          14m
+</pre>
+The output confirms that our Kafka cluster, as defined in 'k8s/kafka.yaml',
+consists of three Kafka Pods.
+On the other hand, due to the limited resource available on the VM,
+we reduce our Cassandra cluster to a single Pod.
+</p>
+
+<p>
+Kafka provides <span class="command">kafka-topics.sh</span>
+to manage and inspect topics.
+Like tools to manage Postgres and Cassandra databases,
+We run it inside a Kafka Pod, so no Kafka command-line
+tools need to be installed on the VM.
+First, list available topics,
+<pre class="console">
+ubuntu@ubuntu24:~/ece573-prj06$ kubectl exec kafka-0 -- \
+  /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
+  --list
+marketplace.commands
+</pre>
+It shows the topic 'marketplace.commands', which was created
+when we create the cluster.
+Now, you can learn more details of the topic by describing it,
+<pre class="console">
+ubuntu@ubuntu24:~/ece573-prj06$ kubectl exec kafka-0 -- \
+  /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
+  --describe --topic marketplace.commands
+Topic: marketplace.commands  TopicId: DGfjYogWRL2gur00OHFnSA PartitionCount: 4  ReplicationFactor: 3      Configs: min.insync.replicas=2,retention.ms=604800000
+  Topic: marketplace.commands  Partition: 0  Leader: 3  Replicas: 3,1,2 Isr: 3,1,2 Elr:    LastKnownElr:
+  Topic: marketplace.commands  Partition: 1  Leader: 1  Replicas: 1,2,3 Isr: 1,2,3 Elr:    LastKnownElr:
+  Topic: marketplace.commands  Partition: 2  Leader: 2  Replicas: 2,3,1 Isr: 2,3,1 Elr:    LastKnownElr:
+  Topic: marketplace.commands  Partition: 3  Leader: 1  Replicas: 1,3,2 Isr: 1,3,2 Elr:    LastKnownElr:
+</pre>
+As you can see, the topic has four partitions, each with three replicas.
+A producer writes to the leader of a partition, and Kafka copies records
+to that partition's other replicas.
+The ISR column (Isr) lists the replicas that have kept up.
+</p>
+
+<hr><a name="jobs" class="section">
+III. Marketplace Commands</a>
+
+<p>
+Now that Kafka is running, applications can use producers and consumers
+to communicate through the topic.
+In this project, the marketplace API is the producer;
+the marketplace workers are consumers.
+The script <span class="command">deploy_apps.sh</span>
+builds their images, loads them into kind, applies 'k8s/apps.yaml',
+and waits for the Deployments to become ready.
+The same file defines two marketplace API Pods and two worker Pods.
+<pre class="console">
+ubuntu@ubuntu24:~/ece573-prj06$ ./deploy_apps.sh
+...
+deployment "marketplace-service" successfully rolled out
+deployment "marketplace-worker" successfully rolled out
+Ready: marketplace http://127.0.0.1:8080; login http://127.0.0.1:8081
+ubuntu@ubuntu24:~/ece573-prj06$ kubectl get pods,services
+NAME                                       READY   STATUS    RESTARTS   AGE
+pod/cassandra-0                            1/1     Running   0          118m
+pod/kafka-0                                1/1     Running   0          116m
+pod/kafka-1                                1/1     Running   0          116m
+pod/kafka-2                                1/1     Running   0          116m
+pod/login-service-86c584f947-dmxqf         1/1     Running   0          2m17s
+pod/marketplace-service-867885c6b9-fxkqq   1/1     Running   0          2m17s
+pod/marketplace-service-867885c6b9-vmlcj   1/1     Running   0          2m16s
+pod/marketplace-worker-57754b578b-b4mb8    1/1     Running   0          2m17s
+pod/marketplace-worker-57754b578b-cbqfq    1/1     Running   0          2m16s
+pod/postgres-0                             1/1     Running   0          118m
+
+NAME                          TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)             AGE
+service/cassandra             ClusterIP   None            <none>        9042/TCP            118m
+service/kafka-headless        ClusterIP   None            <none>        9092/TCP,9093/TCP   116m
+service/kubernetes            ClusterIP   10.96.0.1       <none>        443/TCP             118m
+service/login-service         NodePort    10.96.251.100   <none>        8081:30081/TCP      2m17s
+service/marketplace-service   NodePort    10.96.246.64    <none>        8080:30080/TCP      2m17s
+service/postgres              ClusterIP   10.96.248.121   <none>        5432/TCP            118m
+</pre>
+</p>
+
+<p>
+Similar to Project 5,
+the baseline <span class="command">./run_baseline.sh</span>
+creates both account, grants buyer credit, lists an item,
+completes an order, checks the account and listing views,
+and confirms that the same listing cannot be ordered twice.
+<pre class="console">
+ubuntu@ubuntu24:~/ece573-prj06$ ./run_baseline.sh
+Set kubectl context to "kind-ece573-prj06"
+Checking application endpoint http://127.0.0.1:8080/healthz...
+Checking application endpoint http://127.0.0.1:8081/healthz...
+Baseline passed with seller Alice_bb7cb91bfb8b2e7c and buyer Bob_bb7cb91bfb8b2e7c. Responses are saved in out/.
+</pre>
+</p>
+
+<p>
+However, this project uses an architecture
+that is very different from our previous projects
+when handling RESTful requests like 'POST /listings' and 'POST /orders'.
+Instead of updating the databases directly,
+the marketplace services publish corresponding commands
+to Kafka under the topic 'marketplace.commands'.
+The marketplace workers among the Kafka consumer group
+will later receive the commands,
+write the business result and job status to Postgres,
+and then attempt the Cassandra read-view update.
+In this architecture, Kafka decouples acceptance
+of listing and order requests from their Postgres writes.
+In case Postgres is temporarily overloaded,
+existing marketplace services can continue to serve clients
+by accepting these requests as long as Kafka is available.
+Request processing and job-status updates may be delayed
+until load reduces and Postgres recovers.
+Note that this architectural change also requires
+changes of the RESTful clients since the listings
+or orders are not completed immediately.
+We use a simple mechanism to hide the change
+by waiting at the end of the scripts
+<span class="command">scripts/list.sh</span>
+and <span class="command">scripts/order.sh</span>
+until completion via <span class="command">scripts/wait-job.sh</span>.
+</p>
+
+<p>
+To understand the details on how RESTful requests are handled,
+start with <span class="command">kafka-console-consumer.sh</span>
+that allows you to inspect messages published to Kafka.
+Ignore the error at the end since we use a timeout here for the script
+to terminate itself when no more messages are available.
+<pre class="console">
+ubuntu@ubuntu24:~/ece573-prj06$ kubectl exec kafka-0 -- \
+  /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
+  --topic marketplace.commands --from-beginning --timeout-ms 5000 \
+  --property print.partition=true --property print.offset=true
+...
+Partition:1     Offset:0        {"job_id":"0eee2c19f7c605d9b9ff41e04060ce61","kind":"listing",
+  "actor_id":"Alice_bb7cb91bfb8b2e7c","submitted_at":"2026-11-07T19:42:01.450496Z",
+  "payload":{"seller_id":"Alice_bb7cb91bfb8b2e7c","title":"Used textbook","credit_cost":25}}
+Partition:1     Offset:1        {"job_id":"36c46f43e14b9f4e89744d43a5e1ab3c","kind":"order",
+  "actor_id":"Bob_bb7cb91bfb8b2e7c","submitted_at":"2026-11-07T19:42:01.516503Z",
+  "payload":{"listing_id":"listing-1","buyer_id":"Bob_bb7cb91bfb8b2e7c"}}
+Partition:1     Offset:2        {"job_id":"6632d092f5726c3553be4c909de91418","kind":"order",
+  "actor_id":"Bob_bb7cb91bfb8b2e7c","submitted_at":"2026-11-07T19:42:01.571224Z",
+  "payload":{"listing_id":"listing-1","buyer_id":"Bob_bb7cb91bfb8b2e7c"}}
+...
+Processed a total of 3 messages
+</pre>
+Note that I have modified the outputs to help you identify the various
+parts of the messages better.
+As you can see, these are the three commands our marketplace services
+have published: one lists an item, one orders the item,
+and one orders the item again.
+Next, obtain logs from marketplace services and marketplace workers
+and then inspect them to trace how commands are published and consumed.
+<pre class="console">
+ubuntu@ubuntu24:~/ece573-prj06$ kubectl logs deployment/marketplace-service --all-pods=true --prefix=true > out/baseline-services.log
+ubuntu@ubuntu24:~/ece573-prj06$ kubectl logs deployment/marketplace-worker --all-pods=true --prefix=true > out/baseline-workers.log
+</pre>
+</p>
+
+<hr><a name="design" class="section">IV. Exploring Future Improvements</a>
+
+<p>
+Our marketplace now has a relatively complete architecture
+that combines RESTful services with Kafka as the message broker,
+Cassandra for read views, and Postgres for ground truth.
+In this section, we will outline a few possible improvements
+for you to evaluate without actually implementing them.
+</p>
+
+<ol>
+<li><p><b>Account job history.</b>
+Currently to check the job status, marketplace services need to query
+Postgres, which may become the bottleneck of the system.
+In addition, the account query doesn't list recent jobs
+which could be very useful.
+Explain how we can address these two issues by introducing
+a Cassandra job view table.
+Identify the partition and clustering key for your design.
+</p></li>
+
+<li><p><b>Bounded retries.</b>
+What happens to the marketplace when there are failures
+in Kafka or Cassandra respectively?
+Similar to Project 5, we may address transient failures by
+adding bounded retries when marketplace services fail to publish to Kafka,
+or when marketplace workers fail to update Cassandra.
+Discuss how the system will react as we increase the number of retries
+at these two locations respectively.
+</p></li>
+
+<li><p><b>Idempotent ordering.</b>
+A buyer submits an order, loses the HTTP response,
+then submits it again and receives a new job ID.
+The first job may complete while the second is rejected
+because the listing is sold.
+Is it possible for the service to recognize the same buyer's
+repeated purchase and return the original order ID without charging twice?
+Discuss where this decision must be made to remain correct
+with concurrent workers and crash recovery
+and what should happen for a different buyer.</p></li>
+
+</ol>
+
+<hr><a name="report" class="section">
+V. Project Deliverables</a>
+
+<p>
+Prepare a project report in .doc/.docx or .pdf format
+and submit it to Canvas before the deadline.
+Your project report should include the following
+for a total of 20 points:
+<ul>
+<li>
+Section II
+  <ul>
+  <li>(1 point)
+  Provide a screenshot to show that the 3 Kafka Pods are ready.
+  </li>
+  <li>(2 points)
+  Provide a screenshot to show that the topic 'marketplace.commands'
+  are ready with 4 partitions.
+  Explain what "Configs: min.insync.replicas=2,retention.ms=604800000" means.
+  Identify how the 4 partitions are mapped to the 3 Kafka pods with 3 replicas each.
+  </li>
+  </ul>
+</li>
+<li>
+Section III
+  <ul>
+  <li>(1 point)
+  Provide a screenshot to show that the baseline completes successfully.
+  </li>
+  <li>(9 points)
+  Trace the three requests in baseline to list an item, order it, and order again
+  by identifying them from the log files for marketplace services and workers,
+  as well as the commands from Kafka.
+  Use timestamps to estimate the time between Kafka acknowledging
+  each command and a worker beginning to process it.
+  </li>
+  <li>(1 point)
+  Based on the log file for marketplace and workers,
+  explain how the Kafka partitions are assigned
+  to marketplace worker Pods.
+  </li>
+</ul>
+</li>
+<li>
+Section IV
+  <ul>
+  <li>(6 points)
+  Answer the questions for the three future design improvements.
+  </li>
+  </ul>
+</li>
+</ul>
+</p>
+
+</body>
+</html>
